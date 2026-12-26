@@ -3,7 +3,7 @@ import React, { useEffect, useState, useRef } from "react";
 import "./App.css";
 import Auth from "./Auth";
 
-const API = "https://multilingual-text-to-speech-3.onrender.com"; 
+const API = "https://multilingual-tts-backend.onrender.com"; 
 
 const languages = [
   { name: "English", code: "en-US" },
