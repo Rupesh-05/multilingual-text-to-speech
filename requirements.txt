@@ -1,0 +1,5 @@
+Flask
+Flask-Cors
+edge-tts
+deep-translator
+gunicorn
