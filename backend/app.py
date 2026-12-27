@@ -1,4 +1,3 @@
-
 from flask import Flask, jsonify, request, send_file, session
 from flask_cors import CORS
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -10,10 +9,16 @@ import sqlite3
 import io
 import os
 import re
+import time
+import threading
+
 
 app = Flask(__name__)
 
-# Configuration
+# =====================================================
+# CONFIGURATION
+# =====================================================
+
 FRONTEND_URL = os.getenv("FRONTEND_URL", "").rstrip("/")
 
 app.secret_key = os.getenv(
@@ -41,8 +46,15 @@ app.config["SESSION_COOKIE_SAMESITE"] = (
 )
 app.config["SESSION_COOKIE_SECURE"] = bool(FRONTEND_URL)
 
-# Database
-DATABASE = os.path.join(os.path.dirname(__file__), "tts_app.db")
+
+# =====================================================
+# DATABASE
+# =====================================================
+
+DATABASE = os.path.join(
+    os.path.dirname(__file__),
+    "tts_app.db"
+)
 
 
 def get_db():
@@ -52,6 +64,7 @@ def get_db():
 
 
 def init_db():
+
     connection = get_db()
 
     connection.execute("""
@@ -80,55 +93,72 @@ def init_db():
     connection.close()
 
 
-# Initialize database when Flask/Gunicorn loads the application
+# Initialize database when Flask/Gunicorn loads
 init_db()
 
 
-# Supported voices
+# =====================================================
+# SUPPORTED VOICES
+# =====================================================
+
 VOICES = {
+
     "en-US": {
         "female": "en-US-AriaNeural",
         "male": "en-US-GuyNeural"
     },
+
     "hi-IN": {
         "female": "hi-IN-SwaraNeural",
         "male": "hi-IN-MadhurNeural"
     },
+
     "gu-IN": {
         "female": "gu-IN-DhwaniNeural",
         "male": "gu-IN-NiranjanNeural"
     },
+
     "mr-IN": {
         "female": "mr-IN-AarohiNeural",
         "male": "mr-IN-ManoharNeural"
     },
+
     "es-ES": {
         "female": "es-ES-ElviraNeural",
         "male": "es-ES-AlvaroNeural"
     },
+
     "fr-FR": {
         "female": "fr-FR-DeniseNeural",
         "male": "fr-FR-HenriNeural"
     },
+
     "de-DE": {
         "female": "de-DE-KatjaNeural",
         "male": "de-DE-ConradNeural"
     },
+
     "te-IN": {
         "female": "te-IN-ShrutiNeural",
         "male": "te-IN-MohanNeural"
     }
 }
 
+
 LANGUAGE_CODES = {
     language: language for language in VOICES
 }
 
 
-# Login protection
+# =====================================================
+# LOGIN PROTECTION
+# =====================================================
+
 def login_required(function):
+
     @wraps(function)
     def wrapper(*args, **kwargs):
+
         if "user_id" not in session:
             return jsonify({
                 "error": "Please log in first"
@@ -139,32 +169,105 @@ def login_required(function):
     return wrapper
 
 
-# Translation with caching
+# =====================================================
+# TRANSLATION SYSTEM
+# CACHING + REQUEST SPACING + RETRIES
+# =====================================================
+
+_translation_lock = threading.Lock()
+
+_last_translation_request = 0
+
+_MIN_TRANSLATION_INTERVAL = 1.2
+
+
+def is_translation_rate_limit(error):
+
+    message = str(error).lower()
+
+    return (
+        "too many requests" in message
+        or "rate limit" in message
+        or "429" in message
+        or "quota" in message
+    )
+
+
 @lru_cache(maxsize=256)
 def translate_text(text, language):
 
+    global _last_translation_request
+
+    # English does not need translation
     if language == "en-US":
         return text
 
-    translated = MyMemoryTranslator(
-        source="en-US",
-        target=LANGUAGE_CODES[language]
-    ).translate(text)
+    if language not in LANGUAGE_CODES:
+        raise Exception("Unsupported translation language")
 
-    if not translated:
-        raise Exception("Translation returned empty text")
+    # Serialize translation requests within this process
+    with _translation_lock:
 
-    return translated
+        max_attempts = 3
+
+        for attempt in range(max_attempts):
+
+            try:
+
+                # Maintain a minimum gap between requests
+                current_time = time.time()
+
+                elapsed = (
+                    current_time - _last_translation_request
+                )
+
+                if elapsed < _MIN_TRANSLATION_INTERVAL:
+
+                    time.sleep(
+                        _MIN_TRANSLATION_INTERVAL - elapsed
+                    )
+
+                _last_translation_request = time.time()
+
+                translated = MyMemoryTranslator(
+                    source="en-US",
+                    target=LANGUAGE_CODES[language]
+                ).translate(text)
+
+                if not translated:
+                    raise Exception(
+                        "Translation returned empty text"
+                    )
+
+                return translated
+
+            except Exception as error:
+
+                if (
+                    is_translation_rate_limit(error)
+                    and attempt < max_attempts - 1
+                ):
+
+                    wait_time = 5 * (attempt + 1)
+
+                    time.sleep(wait_time)
+
+                    continue
+
+                raise
 
 
 def translation_error_message(error):
+
     message = str(error).lower()
 
     if (
         "too many requests" in message
         or "rate limit" in message
         or "429" in message
+        or "quota" in message
     ):
+
         return (
             "Translation service is temporarily busy. "
             "Please wait a few minutes and try again."
@@ -176,16 +279,23 @@ def translation_error_message(error):
     )
 
 
+# =====================================================
 # HEALTH CHECK
+# =====================================================
+
 @app.route("/api/health", methods=["GET"])
 def health():
+
     return jsonify({
         "status": "success",
         "message": "Text-to-Speech Backend is running!"
     })
 
 
+# =====================================================
 # REGISTER
+# =====================================================
+
 @app.route("/api/register", methods=["POST"])
 def register():
 
@@ -196,16 +306,22 @@ def register():
     password = data.get("password", "")
 
     if not username or not email or not password:
+
         return jsonify({
             "error": "All fields are required"
         }), 400
 
-    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+    if not re.match(
+        r"^[^@\s]+@[^@\s]+\.[^@\s]+$",
+        email
+    ):
+
         return jsonify({
             "error": "Enter a valid email address"
         }), 400
 
     if len(password) < 8:
+
         return jsonify({
             "error": "Password must contain at least 8 characters"
         }), 400
@@ -213,17 +329,23 @@ def register():
     connection = get_db()
 
     try:
+
         cursor = connection.execute(
             """
             INSERT INTO users (username, email, password)
             VALUES (?, ?, ?)
             """,
-            (username, email, generate_password_hash(password))
+            (
+                username,
+                email,
+                generate_password_hash(password)
+            )
         )
 
         connection.commit()
 
         session.clear()
+
         session["user_id"] = cursor.lastrowid
         session["username"] = username
 
@@ -234,15 +356,20 @@ def register():
         }), 201
 
     except sqlite3.IntegrityError:
+
         return jsonify({
             "error": "This email is already registered"
         }), 409
 
     finally:
+
         connection.close()
 
 
+# =====================================================
 # LOGIN
+# =====================================================
+
 @app.route("/api/login", methods=["POST"])
 def login():
 
@@ -252,6 +379,7 @@ def login():
     password = data.get("password", "")
 
     if not email or not password:
+
         return jsonify({
             "error": "Enter your email and password"
         }), 400
@@ -266,13 +394,16 @@ def login():
     connection.close()
 
     if not user or not check_password_hash(
-        user["password"], password
+        user["password"],
+        password
     ):
+
         return jsonify({
             "error": "Invalid email or password"
         }), 401
 
     session.clear()
+
     session["user_id"] = user["id"]
     session["username"] = user["username"]
 
@@ -283,11 +414,15 @@ def login():
     })
 
 
+# =====================================================
 # CHECK CURRENT USER
+# =====================================================
+
 @app.route("/api/me", methods=["GET"])
 def current_user():
 
     if "user_id" not in session:
+
         return jsonify({
             "logged_in": False
         })
@@ -298,7 +433,10 @@ def current_user():
     })
 
 
+# =====================================================
 # LOGOUT
+# =====================================================
+
 @app.route("/api/logout", methods=["POST"])
 def logout():
 
@@ -310,7 +448,10 @@ def logout():
     })
 
 
+# =====================================================
 # SAVE SPEECH HISTORY
+# =====================================================
+
 @app.route("/api/history", methods=["POST"])
 @login_required
 def save_history():
@@ -323,23 +464,29 @@ def save_history():
     date = data.get("date", "")
 
     try:
+
         rate = float(data.get("rate", 1))
+
     except (TypeError, ValueError):
+
         return jsonify({
             "error": "Invalid speaking speed"
         }), 400
 
     if not text or len(text) > 500:
+
         return jsonify({
             "error": "Text must contain 1 to 500 characters"
         }), 400
 
     if language not in VOICES or voice not in ["male", "female"]:
+
         return jsonify({
             "error": "Invalid language or voice"
         }), 400
 
     if not 0.5 <= rate <= 2:
+
         return jsonify({
             "error": "Invalid speaking speed"
         }), 400
@@ -352,7 +499,14 @@ def save_history():
         (user_id, text, language, voice, rate, date)
         VALUES (?, ?, ?, ?, ?, ?)
         """,
-        (session["user_id"], text, language, voice, rate, date)
+        (
+            session["user_id"],
+            text,
+            language,
+            voice,
+            rate,
+            date
+        )
     )
 
     connection.commit()
@@ -364,7 +518,10 @@ def save_history():
     })
 
 
+# =====================================================
 # GET SPEECH HISTORY
+# =====================================================
+
 @app.route("/api/history", methods=["GET"])
 @login_required
 def get_history():
@@ -383,10 +540,15 @@ def get_history():
 
     connection.close()
 
-    return jsonify([dict(row) for row in rows])
+    return jsonify([
+        dict(row) for row in rows
+    ])
 
 
+# =====================================================
 # CLEAR SPEECH HISTORY
+# =====================================================
+
 @app.route("/api/history", methods=["DELETE"])
 @login_required
 def delete_history():
@@ -407,7 +569,10 @@ def delete_history():
     })
 
 
-# TRANSLATION
+# =====================================================
+# TRANSLATION API
+# =====================================================
+
 @app.route("/api/translate", methods=["POST"])
 def translate_api():
 
@@ -417,22 +582,29 @@ def translate_api():
     language = data.get("language", "en-US")
 
     if not text:
+
         return jsonify({
             "error": "Please enter some text"
         }), 400
 
     if len(text) > 500:
+
         return jsonify({
             "error": "Maximum 500 characters allowed"
         }), 400
 
     if language not in LANGUAGE_CODES:
+
         return jsonify({
             "error": "Language not supported"
         }), 400
 
     try:
-        translated_text = translate_text(text, language)
+
+        translated_text = translate_text(
+            text,
+            language
+        )
 
         return jsonify({
             "status": "success",
@@ -441,6 +613,7 @@ def translate_api():
         })
 
     except Exception as error:
+
         app.logger.exception("Translation failed")
 
         return jsonify({
@@ -448,7 +621,10 @@ def translate_api():
         }), 503
 
 
-# SPEECH GENERATION
+# =====================================================
+# TEXT TO SPEECH GENERATION
+# =====================================================
+
 @app.route("/api/tts", methods=["POST"])
 def generate_speech():
 
@@ -459,43 +635,58 @@ def generate_speech():
     voice_type = data.get("voice", "female")
 
     try:
+
         rate = float(data.get("rate", 1))
+
     except (TypeError, ValueError):
+
         return jsonify({
             "error": "Invalid speaking speed"
         }), 400
 
     if not text:
+
         return jsonify({
             "error": "Please enter some text"
         }), 400
 
     if len(text) > 500:
+
         return jsonify({
             "error": "Maximum 500 characters allowed"
         }), 400
 
     if language not in VOICES:
+
         return jsonify({
             "error": "Language not supported"
         }), 400
 
     if voice_type not in ["male", "female"]:
+
         return jsonify({
             "error": "Invalid voice selection"
         }), 400
 
     if not 0.5 <= rate <= 2:
+
         return jsonify({
             "error": "Speaking speed must be between 0.5 and 2"
         }), 400
 
     # Translate text
     try:
-        translated_text = translate_text(text, language)
+
+        translated_text = translate_text(
+            text,
+            language
+        )
 
     except Exception as error:
-        app.logger.exception("Speech translation failed")
+
+        app.logger.exception(
+            "Speech translation failed"
+        )
 
         return jsonify({
             "error": translation_error_message(error)
@@ -522,6 +713,7 @@ def generate_speech():
             async for chunk in communicate.stream():
 
                 if chunk["type"] == "audio":
+
                     audio_data.extend(chunk["data"])
 
             return bytes(audio_data)
@@ -529,6 +721,7 @@ def generate_speech():
         audio_data = asyncio.run(create_audio())
 
         if not audio_data:
+
             return jsonify({
                 "error": "No audio was generated"
             }), 500
@@ -541,12 +734,23 @@ def generate_speech():
         )
 
     except Exception:
-        app.logger.exception("Speech generation failed")
+
+        app.logger.exception(
+            "Speech generation failed"
+        )
 
         return jsonify({
             "error": "Speech generation failed. Please try again."
         }), 500
 
 
+# =====================================================
+# RUN APPLICATION
+# =====================================================
+
 if __name__ == "__main__":
-    app.run(debug=True, port=5000)
+
+    app.run(
+        debug=True,
+        port=5000
+    )
