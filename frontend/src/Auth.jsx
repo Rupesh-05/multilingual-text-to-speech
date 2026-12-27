@@ -1,7 +1,7 @@
 
 import React, { useState } from "react";
 
-const API = "https://multilingual-text-to-speech-3.onrender.com";
+const API = "https://multilingual-tts-backend.onrender.com";
 
 function Auth({ onLogin }) {
   const [isLogin, setIsLogin] = useState(true);
