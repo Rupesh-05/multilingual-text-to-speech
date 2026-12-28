@@ -1,7 +1,7 @@
 from flask import Flask, jsonify, request, send_file, session
 from flask_cors import CORS
 from werkzeug.security import generate_password_hash, check_password_hash
-from deep_translator import MyMemoryTranslator
+from deep_translator import GoogleTranslator
 from functools import wraps, lru_cache
 import edge_tts
 import asyncio
@@ -146,7 +146,14 @@ VOICES = {
 
 
 LANGUAGE_CODES = {
-    language: language for language in VOICES
+    "en-US": "en",
+    "hi-IN": "hi",
+    "gu-IN": "gu",
+    "mr-IN": "mr",
+    "es-ES": "es",
+    "fr-FR": "fr",
+    "de-DE": "de",
+    "te-IN": "te"
 }
 
 
@@ -229,8 +236,8 @@ def translate_text(text, language):
 
                 _last_translation_request = time.time()
 
-                translated = MyMemoryTranslator(
-                    source="en-US",
+                translated =  GoogleTranslator(
+                    source="en",
                     target=LANGUAGE_CODES[language]
                 ).translate(text)
 
